@@ -3,23 +3,51 @@
 //! Writing to HKCU needs no elevation and is undone by clearing the same value. The entry is read
 //! back from the registry rather than mirrored in settings, so changes made with `regedit` or
 //! another tool show up in the menu too.
+//!
+//! Task Manager's *Startup apps* and Settings > Apps > Startup switch an entry off without
+//! removing it: they leave the Run value alone and write a binary value of the same name under
+//! `Explorer\StartupApproved\Run` whose first byte is odd (even, or no value, means on). That
+//! format is undocumented but long-standing, so it is read to report the entry honestly, and the
+//! value is deleted rather than rewritten when the entry is turned on or off.
 
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, w};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Where Windows records entries the user switched off in Task Manager or Settings.
+const APPROVED_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE_NAME: PCWSTR = w!("Grouply");
 /// Longest command line the menu will accept; the registry itself has no such limit.
 const MAX_VALUE: usize = 1024;
 
-/// Whether a start-with-Windows entry exists.
+/// Whether a start-with-Windows entry exists and Windows will act on it.
 pub fn is_enabled() -> bool {
-    command().is_some()
+    command().is_some() && !vetoed()
+}
+
+/// Whether the user switched the entry off in Task Manager or Settings. Anything unexpected,
+/// from a missing value to one too long for the buffer, counts as not switched off.
+fn vetoed() -> bool {
+    let mut flags = [0u8; 16];
+    let mut bytes = flags.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED_KEY,
+            VALUE_NAME,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(flags.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    status.is_ok() && bytes >= 1 && flags[0] & 1 == 1
 }
 
 /// The command line stored in the Run key, if any.
@@ -60,7 +88,8 @@ pub fn command() -> Option<String> {
 }
 
 /// Adds or removes the entry for this executable. The path is quoted, as Windows expects when it
-/// contains spaces.
+/// contains spaces. Either way the switched-off flag goes too: turning the entry on must make
+/// Windows start it again, and removing it shouldn't leave a flag behind for a later entry.
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     unsafe {
         let mut key = HKEY::default();
@@ -103,6 +132,10 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
             }
         };
         let _ = RegCloseKey(key);
+        if status.is_ok() {
+            // Usually there is no flag to delete, which is fine.
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, VALUE_NAME);
+        }
         status
             .ok()
             .map_err(|e| format!("couldn't change the sign-in entry: {e}"))

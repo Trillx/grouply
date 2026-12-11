@@ -3,6 +3,10 @@
 //! Out-of-context hooks need no DLL in the target process, so one native ARM64 Grouply sees
 //! events from every application regardless of its architecture. The callback runs on our UI
 //! thread; it only queues the event and wakes the controller, which handles it outside the hook.
+//!
+//! Every event the system delivers wakes this thread, wanted or not. Location changes are the
+//! bulk of them (each pointer move is one), and they only matter to keep a group together, so
+//! that hook is installed only while a group exists. See [`watch_members`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -35,6 +39,14 @@ thread_local! {
     static QUEUE: RefCell<VecDeque<WinEvent>> = const { RefCell::new(VecDeque::new()) };
     static SINK: Cell<isize> = const { Cell::new(0) };
     static POSTED: Cell<bool> = const { Cell::new(false) };
+    /// The location and name hook, while a group exists.
+    static MEMBERS: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+}
+
+fn hook(min: u32, max: u32) -> Option<HWINEVENTHOOK> {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let hook = unsafe { SetWinEventHook(min, max, None, Some(callback), 0, 0, flags) };
+    (!hook.is_invalid()).then_some(hook)
 }
 
 pub struct Hooks(Vec<HWINEVENTHOOK>);
@@ -45,18 +57,17 @@ impl Hooks {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
+            // Not one range: EVENT_OBJECT_SHOW lies between these two and isn't used.
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let mut hooks = Self(Vec::with_capacity(ranges.len()));
         for (min, max) in ranges {
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            let hook = unsafe { SetWinEventHook(min, max, None, Some(callback), 0, 0, flags) };
-            if hook.is_invalid() {
-                return Err(windows::core::Error::from_thread());
-            }
-            hooks.0.push(hook);
+            // On failure the hooks made so far are removed as `hooks` drops.
+            hooks
+                .0
+                .push(hook(min, max).ok_or_else(windows::core::Error::from_thread)?);
         }
         Ok(hooks)
     }
@@ -64,9 +75,23 @@ impl Hooks {
 
 impl Drop for Hooks {
     fn drop(&mut self) {
+        watch_members(false);
         for &hook in &self.0 {
             let _ = unsafe { UnhookWinEvent(hook) };
         }
+    }
+}
+
+/// Turns the hook for moved and renamed windows on or off. Only group members are followed, so
+/// the controller keeps it on exactly while a group exists. Safe to call repeatedly.
+pub fn watch_members(on: bool) {
+    match (on, MEMBERS.get()) {
+        (true, None) => MEMBERS.set(hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE)),
+        (false, Some(hook)) => {
+            let _ = unsafe { UnhookWinEvent(hook) };
+            MEMBERS.set(None);
+        }
+        _ => {}
     }
 }
 

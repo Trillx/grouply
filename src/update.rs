@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 pub const MANIFEST_NAME: &str = "manifest.txt";
 
-/// Release asset suffix and PE machine type for the executable being compiled.
+/// Release asset suffix for the executable being compiled. The platform layer may pick another
+/// one at run time: an x64 build running emulated on an ARM64 PC updates to the native build.
 pub const ARCH: &str = if cfg!(target_arch = "aarch64") {
     "arm64"
 } else if cfg!(target_arch = "x86_64") {
@@ -19,13 +20,15 @@ pub const ARCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "x86"
 };
-pub const PE_MACHINE: u16 = if cfg!(target_arch = "aarch64") {
-    0xAA64
-} else if cfg!(target_arch = "x86_64") {
-    0x8664
-} else {
-    0x014C
-};
+
+/// The PE machine type a build for the release asset suffix `arch` must have.
+pub fn pe_machine_for(arch: &str) -> u16 {
+    match arch {
+        "arm64" => 0xAA64,
+        "x64" => 0x8664,
+        _ => 0x014C,
+    }
+}
 
 const DEFAULT_REPO: &str = "Trillx/grouply";
 
@@ -283,6 +286,12 @@ impl Updater {
             Some(Busy::Downloading) => return Status::Downloading,
             None => {}
         }
+        // A failed check is worth showing unless there is still an update to offer.
+        if let Some(error) = &self.error
+            && self.behind() == 0
+        {
+            return Status::CheckFailed(error.clone());
+        }
         if self.latest.is_some() {
             return match self.behind() {
                 0 => Status::UpToDate,
@@ -434,6 +443,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_shows_when_there_is_nothing_to_install() {
+        let mut u = Updater::new(release(41), "arm64");
+        u.begin_check();
+        u.checked(Ok(manifest(41)));
+        assert_eq!(u.status(), Status::UpToDate);
+        u.begin_check();
+        u.checked(Err("offline".into()));
+        assert_eq!(u.status(), Status::CheckFailed("offline".into()));
+        u.begin_check();
+        u.checked(Ok(manifest(41)));
+        assert_eq!(u.status(), Status::UpToDate, "a later success clears it");
+    }
+
+    #[test]
     fn up_to_date_or_ahead_or_missing_arch_means_nothing_to_install() {
         for (ours, latest, arch) in [(43, 43, "arm64"), (44, 43, "arm64"), (40, 43, "x64")] {
             let mut u = Updater::new(release(ours), arch);
@@ -495,6 +518,14 @@ mod tests {
         assert_eq!(pe_machine(b"PK\x03\x04"), None);
         image[0x40] = b'X';
         assert_eq!(pe_machine(&image), None);
+    }
+
+    #[test]
+    fn maps_asset_suffixes_to_pe_machines() {
+        assert_eq!(pe_machine_for("arm64"), 0xAA64);
+        assert_eq!(pe_machine_for("x64"), 0x8664);
+        assert_eq!(pe_machine_for("x86"), 0x014C);
+        assert_eq!(pe_machine_for(ARCH), pe_machine_for(ARCH));
     }
 
     #[test]

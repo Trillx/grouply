@@ -213,9 +213,25 @@ pub fn config_path() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("Grouply").join("settings.toml"))
 }
 
+/// Reads a settings file as text, whatever a Windows editor or shell saved it as: UTF-8 with or
+/// without a byte-order mark, or UTF-16 (PowerShell's `>` and Notepad's "UTF-16 LE"). Bytes that
+/// are neither become U+FFFD, which only matters inside comments.
+fn read_text(path: &Path) -> io::Result<String> {
+    let bytes = fs::read(path)?;
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|&pair| unit(pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    Ok(match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
 /// Reads `path`, or writes and returns the defaults when it does not exist yet.
 pub fn load_or_create(path: &Path) -> Loaded {
-    match fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) => parse(&text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let settings = Settings::default();
@@ -237,15 +253,10 @@ pub fn load_or_create(path: &Path) -> Loaded {
     }
 }
 
-/// Reads `path` for an explicit reload. Missing or unreadable files fall back to the defaults.
-pub fn load(path: &Path) -> Loaded {
-    match fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(error) => Loaded {
-            warnings: vec![format!("couldn't read {}: {error}", path.display())],
-            ..Loaded::default()
-        },
-    }
+/// Reads `path` for an explicit reload. A missing or unreadable file is an error, so the caller
+/// keeps the settings it is running with instead of falling back to the defaults.
+pub fn load(path: &Path) -> io::Result<Loaded> {
+    read_text(path).map(|text| parse(&text))
 }
 
 impl Settings {
@@ -565,10 +576,50 @@ mod tests {
         let dir = temp_dir("round-trip");
         let path = dir.join("settings.toml");
         custom().save(&path).expect("write settings");
-        let loaded = load(&path);
+        let loaded = load(&path).expect("read settings");
         assert_eq!(loaded.settings, custom());
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_saved_as_utf16_or_with_stray_bytes_still_load() {
+        let dir = temp_dir("encodings");
+        fs::create_dir_all(&dir).expect("create directory");
+        let path = dir.join("settings.toml");
+        let text = "# caf\u{e9}\r\nhold_to_group_ms = 900\r\n[bar]\r\nheight = 40\r\n";
+        let utf16 = |bom: [u8; 2], bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            bom.into_iter()
+                .chain(text.encode_utf16().flat_map(bytes))
+                .collect()
+        };
+        let encodings = [
+            ("UTF-16 LE", utf16([0xFF, 0xFE], u16::to_le_bytes)),
+            ("UTF-16 BE", utf16([0xFE, 0xFF], u16::to_be_bytes)),
+            (
+                "UTF-8 with BOM",
+                [b"\xEF\xBB\xBF", text.as_bytes()].concat(),
+            ),
+            // Windows-1252 writes the accented letter as one byte, which is not valid UTF-8.
+            (
+                "ANSI",
+                b"# caf\xE9\r\nhold_to_group_ms = 900\r\n[bar]\r\nheight = 40\r\n".to_vec(),
+            ),
+        ];
+        for (name, bytes) in encodings {
+            fs::write(&path, bytes).expect("write settings");
+            let loaded = load(&path).expect("read settings");
+            assert_eq!(loaded.settings.hold_to_group_ms, 900, "{name}");
+            assert_eq!(loaded.settings.metrics.height, 40, "{name}");
+            assert!(loaded.warnings.is_empty(), "{name}: {:?}", loaded.warnings);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloading_a_missing_file_is_an_error_not_the_defaults() {
+        let path = temp_dir("missing").join("settings.toml");
+        assert!(load(&path).is_err());
     }
 
     #[test]
@@ -579,7 +630,10 @@ mod tests {
         assert_eq!(loaded.settings, Settings::default());
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert!(path.exists());
-        assert_eq!(load(&path).settings, Settings::default());
+        assert_eq!(
+            load(&path).expect("read settings").settings,
+            Settings::default()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -309,7 +309,23 @@ impl TabBar {
                 None
             }
             ZOrder::After(w) => Some(w.hwnd()),
-            ZOrder::TopNormal => Some(HWND_NOTOPMOST),
+            ZOrder::TopNormal => {
+                // HWND_NOTOPMOST only moves a window that is topmost, and HWND_TOP needs the
+                // right to take the foreground. So go up to the topmost band and come straight
+                // back down, which lands above every normal window.
+                let _ = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    )
+                };
+                Some(HWND_NOTOPMOST)
+            }
         };
         let _ = unsafe {
             SetWindowPos(
@@ -387,6 +403,14 @@ fn post(controller: HWND, group: GroupId, cmd: TabCommand) {
             LPARAM(cmd.encode() as isize),
         )
     };
+}
+
+/// Whether the mouse message being handled was generated from touch or pen input, by the
+/// signature Windows documents for such messages' extra information.
+fn from_touch_or_pen() -> bool {
+    const SIGNATURE_MASK: usize = 0xFFFF_FF00;
+    const TOUCH_OR_PEN: usize = 0xFF51_5700;
+    (unsafe { GetMessageExtraInfo() }.0 as usize) & SIGNATURE_MASK == TOUCH_OR_PEN
 }
 
 /// Client coordinates from a mouse message; negative while the mouse is captured outside.
@@ -500,7 +524,13 @@ fn on_left_down(hwnd: HWND, cell: &RefCell<State>, (x, y): (i32, i32)) {
         let Ok(mut st) = cell.try_borrow_mut() else {
             return;
         };
-        let hit = layout::hit_test(&st.geoms, x, y);
+        let hit = match layout::hit_test(&st.geoms, x, y) {
+            // A tab shows its close button when it is active or the mouse is over it. A finger
+            // or pen doesn't hover first, so a tap there would close a window through a button
+            // that was never drawn. It switches to the tab instead, which shows the button.
+            Hit::Close(i) if i != st.active && from_touch_or_pen() => Hit::Tab(i),
+            hit => hit,
+        };
         st.press = Some(Press {
             hit,
             x,
@@ -721,7 +751,7 @@ pub(super) unsafe fn paint_tabs(hdc: HDC, pic: &BarPicture, h: i32) {
                     &mut r,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT,
                 );
-                if active || hovered {
+                if (active || hovered) && !g.close.is_empty() {
                     close_glyph(hdc, g.close, pic.hover == Hit::Close(i), &p, m);
                 }
             }
