@@ -5,6 +5,7 @@
 //! `*` marking the active tab: `*1a2b,3c4d;5e6f,*7a8b`.
 
 const UPDATED_FLAG: &str = "--updated";
+const SELF_TEST_FLAG: &str = "--self-test";
 const GROUPS_FLAG: &str = "--groups=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub struct Launch {
     /// Started by the updater: the previous instance is still exiting.
     pub updated: bool,
     pub groups: Vec<SavedGroup>,
+    /// Start up completely, then exit at once. CI runs this to prove a build starts.
+    pub self_test: bool,
 }
 
 impl Launch {
@@ -66,6 +69,8 @@ impl Launch {
         for arg in args {
             if arg == UPDATED_FLAG {
                 launch.updated = true;
+            } else if arg == SELF_TEST_FLAG {
+                launch.self_test = true;
             } else if let Some(spec) = arg.strip_prefix(GROUPS_FLAG) {
                 launch.groups = decode(spec);
             }
@@ -121,6 +126,7 @@ mod tests {
         assert_eq!(launch.groups, vec![group(&[1, 2], 1)]);
 
         assert_eq!(Launch::parse(Vec::new()), Launch::default());
+        assert!(Launch::parse(["--self-test".to_owned()]).self_test);
         assert_eq!(Launch::args_for(&[]), ["--updated"]);
     }
 }

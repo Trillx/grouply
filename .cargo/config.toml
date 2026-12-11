@@ -1,0 +1,5 @@
+# Link the C runtime into the exe. A clean Windows 11 on ARM install is not guaranteed to have
+# vcruntime140.dll, and Grouply ships as a single file with no installer to add it.
+# A RUSTFLAGS environment variable replaces these flags, so builds for release must not set one.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

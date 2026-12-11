@@ -197,6 +197,44 @@ pub fn step(field: Field) -> i32 {
     }
 }
 
+/// One notch of a mouse wheel, as `WM_MOUSEWHEEL` counts it.
+const WHEEL_DELTA: i32 = 120;
+
+/// Adds up wheel movement until it is worth acting on. Precision touchpads and smooth wheels
+/// send many messages with deltas far below a notch, so each one can't count as a whole step.
+///
+/// The wheel either turns a dial or scrolls the page; the two remainders are separate, and using
+/// one drops the other so a half-finished swipe doesn't leak into the next use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WheelAccumulator {
+    /// Wheel units not yet worth a notch.
+    notch: i32,
+    /// Wheel units times pixels per notch, not yet worth a pixel.
+    pixel: i32,
+}
+
+impl WheelAccumulator {
+    /// Whole notches reached by adding `delta`, positive away from the user. The division
+    /// truncates towards zero, so the remainder keeps its sign and a reversal just subtracts.
+    pub fn notches(&mut self, delta: i32) -> i32 {
+        self.pixel = 0;
+        self.notch += delta;
+        let notches = self.notch / WHEEL_DELTA;
+        self.notch -= notches * WHEEL_DELTA;
+        notches
+    }
+
+    /// Whole pixels reached by adding `delta` when a notch is worth `px_per_notch` pixels. The
+    /// remainder is kept in undivided units, so many small deltas add up exactly.
+    pub fn pixels(&mut self, delta: i32, px_per_notch: i32) -> i32 {
+        self.notch = 0;
+        self.pixel += delta * px_per_notch;
+        let pixels = self.pixel / WHEEL_DELTA;
+        self.pixel -= pixels * WHEEL_DELTA;
+        pixels
+    }
+}
+
 /// Rounds hold times to the 25 ms the controls step in; sizes are whole pixels already.
 fn snap(field: Field, value: i32) -> i32 {
     let unit = if field == Field::HoldToGroup { 25 } else { 1 };
@@ -443,6 +481,57 @@ mod tests {
         assert_eq!(dial_drag(Field::HoldToGroup, 4_000, 0, 96), 4_000);
         assert_eq!(value_at(Field::Height, 0.5), 56);
         assert_eq!(value_at(Field::HoldToGroup, 0.1), 200);
+    }
+
+    #[test]
+    fn small_wheel_deltas_add_up_to_exact_pixels() {
+        // A touchpad swipe: 40 messages of 3 are one notch, however the pixels divide.
+        for px_per_notch in [48, 60, 72, 108] {
+            let mut wheel = WheelAccumulator::default();
+            let scrolled: i32 = (0..40).map(|_| wheel.pixels(3, px_per_notch)).sum();
+            assert_eq!(scrolled, px_per_notch);
+            assert_eq!(wheel, WheelAccumulator::default(), "nothing left over");
+        }
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.pixels(WHEEL_DELTA, 48), 48);
+        assert_eq!(wheel.pixels(-WHEEL_DELTA, 48), -48);
+        // 1/120 of 48 px is under a pixel; the third message crosses it and the rest carries.
+        assert_eq!(wheel.pixels(1, 48), 0);
+        assert_eq!(wheel.pixels(1, 48), 0);
+        assert_eq!(wheel.pixels(1, 48), 1);
+        assert_eq!(wheel.pixels(-1, 48), 0);
+        assert_eq!(wheel.pixels(-3, 48), -1);
+    }
+
+    #[test]
+    fn wheel_notches_need_a_whole_delta_and_carry_the_rest() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.notches(WHEEL_DELTA), 1);
+        assert_eq!(wheel.notches(-3 * WHEEL_DELTA), -3);
+        let turned: i32 = (0..40).map(|_| wheel.notches(3)).sum();
+        assert_eq!(turned, 1, "40 small deltas are one notch, not 40");
+
+        // The remainder carries: 100 + 100 is one notch with 80 left, then 40 more is another.
+        assert_eq!(wheel.notches(100), 0);
+        assert_eq!(wheel.notches(100), 1);
+        assert_eq!(wheel.notches(40), 1);
+        // Reversing subtracts from the remainder instead of dropping it.
+        assert_eq!(wheel.notches(90), 0);
+        assert_eq!(wheel.notches(-60), 0);
+        assert_eq!(wheel.notches(90), 1);
+        assert_eq!(wheel.notches(-119), 0);
+        assert_eq!(wheel.notches(-1), -1);
+    }
+
+    #[test]
+    fn dial_and_page_wheel_remainders_do_not_mix() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.notches(100), 0);
+        // Scrolling the page forgets the part-turned dial, and the other way round.
+        assert_eq!(wheel.pixels(1, 48), 0);
+        assert_eq!(wheel.notches(100), 0);
+        assert_eq!(wheel.pixels(2, 48), 0, "the earlier 1/120 is gone");
+        assert_eq!(wheel.pixels(1, 48), 1);
     }
 
     #[test]

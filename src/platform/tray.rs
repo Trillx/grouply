@@ -38,6 +38,7 @@ pub struct MenuInfo {
 
 pub struct Tray {
     data: NOTIFYICONDATAW,
+    shown: bool,
 }
 
 /// Copies `text` into a fixed-size, NUL-terminated UTF-16 field, truncating if needed.
@@ -50,8 +51,9 @@ fn fill(field: &mut [u16], text: &str) {
 }
 
 impl Tray {
-    /// Adds the icon. Failure is tolerated: Explorer may not be running yet, and the icon is
-    /// re-added when the taskbar announces itself.
+    /// Adds the icon. Failure is tolerated: Explorer may not be running yet, or too busy to
+    /// answer at sign-in. The icon is re-added when the taskbar announces itself, and the caller
+    /// retries while [`Tray::is_shown`] is false.
     pub fn add(owner: HWND, instance: HINSTANCE, callback_message: u32, tooltip: &str) -> Self {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -63,14 +65,24 @@ impl Tray {
             ..Default::default()
         };
         fill(&mut data.szTip, tooltip);
-        let tray = Self { data };
+        let mut tray = Self { data, shown: false };
         tray.show();
         tray
     }
 
-    /// (Re-)adds the icon, e.g. after Explorer restarts.
-    pub fn show(&self) {
-        let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) };
+    /// (Re-)adds the icon, e.g. after Explorer restarts. Returns whether the icon is there.
+    pub fn show(&mut self) -> bool {
+        // An add that timed out may still have reached Explorer, and adding the same icon again
+        // then fails for good. A successful modify shows that it is there after all.
+        self.shown = unsafe {
+            Shell_NotifyIconW(NIM_ADD, &self.data).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool()
+        };
+        self.shown
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
     }
 
     pub fn set_tooltip(&mut self, tooltip: &str) {

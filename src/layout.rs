@@ -139,18 +139,21 @@ pub fn tucked_rect(frame: Rect, work_area: Rect, m: &BarMetrics) -> Rect {
     Rect::new(full.left, full.top, full.right, full.top + tuck_height(m))
 }
 
-/// The strip along the top of the work area that reveals an auto-hidden bar.
-pub fn reveal_band(work_area: Rect, m: &BarMetrics) -> Rect {
+/// The strip along the top of the work area that reveals the auto-hidden bar of the window at
+/// `frame`. It reaches down to the bottom of the expanded bar, which is lower than the top edge
+/// when the window sits a few pixels below it, so the pointer can use the whole bar it revealed.
+pub fn reveal_band(frame: Rect, work_area: Rect, m: &BarMetrics) -> Rect {
+    let bottom = bar_rect(frame, work_area, m).bottom;
     Rect::new(
         work_area.left,
         work_area.top,
         work_area.right,
-        work_area.top + m.height.max(1),
+        bottom.max(work_area.top + 1),
     )
 }
 
-pub fn in_reveal_band(work_area: Rect, m: &BarMetrics, x: i32, y: i32) -> bool {
-    reveal_band(work_area, m).contains(x, y)
+pub fn in_reveal_band(frame: Rect, work_area: Rect, m: &BarMetrics, x: i32, y: i32) -> bool {
+    reveal_band(frame, work_area, m).contains(x, y)
 }
 
 /// One tab's parts, in bar-local coordinates.
@@ -164,14 +167,19 @@ pub struct TabGeom {
 
 /// Lays out `count` equal-width tabs, left-aligned, in a bar of `bar_width` pixels.
 ///
-/// Tabs shrink to share the width but never below `tab_min`; tabs past the right edge are clipped.
+/// Tabs shrink to share the width. Below `tab_min` they keep shrinking, down to an icon and its
+/// padding, because a tab past the bar's right edge can be neither seen nor clicked. Tabs too
+/// narrow for a close button have none (an empty `close`); only then are tabs clipped.
 pub fn layout_tabs(bar_width: i32, count: usize, m: &BarMetrics) -> Vec<TabGeom> {
     if count == 0 {
         return Vec::new();
     }
     let n = count as i32;
     let available = (bar_width - m.spacing * (n - 1)).max(0);
-    let width = (available / n).clamp(m.tab_min, m.tab_max);
+    let share = available / n;
+    let floor = m.tab_min.min(share.max(m.icon + 2 * m.padding));
+    let width = share.clamp(floor, m.tab_max);
+    let has_close = width >= m.icon + m.close + 3 * m.padding;
     let top = m.top_gap;
     let bottom = m.height;
     let mid = (top + bottom) / 2;
@@ -188,18 +196,23 @@ pub fn layout_tabs(bar_width: i32, count: usize, m: &BarMetrics) -> Vec<TabGeom>
                 mid - m.icon / 2 + m.icon,
             );
             let close_right = tab.right - m.padding;
-            let close = Rect::new(
-                close_right - m.close,
-                mid - m.close / 2,
-                close_right,
-                mid - m.close / 2 + m.close,
-            );
-            let text = Rect::new(
-                icon.right + m.padding / 2,
-                top,
-                close.left - m.padding / 2,
-                bottom,
-            );
+            let close = if has_close {
+                Rect::new(
+                    close_right - m.close,
+                    mid - m.close / 2,
+                    close_right,
+                    mid - m.close / 2 + m.close,
+                )
+            } else {
+                Rect::new(tab.right, mid, tab.right, mid)
+            };
+            let text_left = icon.right + m.padding / 2;
+            let text_right = if has_close {
+                close.left - m.padding / 2
+            } else {
+                close_right
+            };
+            let text = Rect::new(text_left, top, text_right.max(text_left), bottom);
             TabGeom {
                 tab,
                 icon,
@@ -294,25 +307,61 @@ mod tests {
 
         let narrow = layout_tabs(300, 3, &m);
         assert_eq!(narrow[0].tab.width(), (300 - 2 * m.spacing) / 3);
+    }
 
-        let crowded = layout_tabs(100, 4, &m);
-        assert!(crowded.iter().all(|g| g.tab.width() == m.tab_min));
+    #[test]
+    fn crowded_tabs_shrink_below_the_minimum_to_stay_on_the_bar() {
+        let m = BarMetrics::default();
+        let crowded = layout_tabs(200, 4, &m);
+        let width = (200 - 3 * m.spacing) / 4;
+        assert!(width < m.tab_min);
+        assert!(crowded.iter().all(|g| g.tab.width() == width));
+        assert!(crowded[3].tab.right <= 200, "the last tab is reachable");
+        // Too narrow for a close button next to the icon: the whole tab switches instead.
+        assert!(crowded.iter().all(|g| g.close.is_empty()));
+        let last = crowded[3].tab;
+        assert_eq!(
+            hit_test(&crowded, last.right - m.padding - 1, m.height / 2),
+            Hit::Tab(3)
+        );
+
+        // With room for both, the close button stays even below the minimum width.
+        let snug = layout_tabs(4 * 60 + 3 * m.spacing, 4, &m);
+        assert!(
+            snug.iter()
+                .all(|g| g.tab.width() == 60 && !g.close.is_empty())
+        );
+
+        // An icon and its padding is the floor; past that, tabs run off the bar.
+        let packed = layout_tabs(100, 4, &m);
+        assert!(
+            packed
+                .iter()
+                .all(|g| g.tab.width() == m.icon + 2 * m.padding)
+        );
     }
 
     #[test]
     fn tab_parts_stay_inside_the_tab() {
         let m = BarMetrics::default();
-        for g in layout_tabs(800, 3, &m) {
-            for part in [g.icon, g.text, g.close] {
-                assert!(
-                    part.left >= g.tab.left && part.right <= g.tab.right,
-                    "{part:?} outside {:?}",
-                    g.tab
-                );
-                assert!(part.top >= g.tab.top && part.bottom <= g.tab.bottom);
+        for bar_width in [800, 200, 100] {
+            for g in layout_tabs(bar_width, 3, &m) {
+                for part in [g.icon, g.text, g.close] {
+                    assert!(
+                        part.left >= g.tab.left && part.right <= g.tab.right,
+                        "{part:?} outside {:?}",
+                        g.tab
+                    );
+                    assert!(part.top >= g.tab.top && part.bottom <= g.tab.bottom);
+                    assert!(part.left <= part.right, "{part:?} is inverted");
+                }
             }
-            assert!(g.text.left < g.text.right);
         }
+        assert!(
+            layout_tabs(800, 3, &m)
+                .iter()
+                .all(|g| g.text.left < g.text.right)
+        );
     }
 
     #[test]
@@ -357,11 +406,27 @@ mod tests {
         assert!(!bar_overlays(normal, WORK, &m));
         assert!(bar_overlays(maximized, WORK, &m));
 
-        let band = reveal_band(WORK, &m);
+        let band = reveal_band(maximized, WORK, &m);
         assert_eq!(band, Rect::new(0, 0, 1920, m.height));
-        assert!(in_reveal_band(WORK, &m, 500, m.height - 1));
-        assert!(!in_reveal_band(WORK, &m, 500, m.height));
-        assert!(!in_reveal_band(WORK, &m, -1, 1), "left of the monitor");
+        assert!(in_reveal_band(maximized, WORK, &m, 500, m.height - 1));
+        assert!(!in_reveal_band(maximized, WORK, &m, 500, m.height));
+        assert!(
+            !in_reveal_band(maximized, WORK, &m, -1, 1),
+            "left of the monitor"
+        );
+    }
+
+    #[test]
+    fn the_reveal_band_covers_the_whole_bar_of_a_window_just_below_the_top_edge() {
+        let m = BarMetrics::default();
+        let near_top = Rect::new(100, 20, 900, 600);
+        assert!(bar_overlays(near_top, WORK, &m));
+        let bar = bar_rect(near_top, WORK, &m);
+        assert_eq!((bar.top, bar.bottom), (20, 20 + m.height));
+        for y in [0, bar.top, bar.bottom - 1] {
+            assert!(in_reveal_band(near_top, WORK, &m, 500, y), "y = {y}");
+        }
+        assert!(!in_reveal_band(near_top, WORK, &m, 500, bar.bottom));
     }
 
     #[test]
@@ -371,7 +436,7 @@ mod tests {
         let full = bar_rect(maximized, WORK, &m);
         let tucked = tucked_rect(maximized, WORK, &m);
         assert_eq!(tucked, Rect::new(full.left, 0, full.right, 5));
-        assert!(in_reveal_band(WORK, &m, 500, tucked.bottom - 1));
+        assert!(in_reveal_band(maximized, WORK, &m, 500, tucked.bottom - 1));
         assert_eq!(tuck_height(&m.scaled(192)), 10);
         let tiny = BarMetrics {
             height: 16,

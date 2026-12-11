@@ -15,6 +15,7 @@ mod platform;
 
 #[cfg(windows)]
 fn main() {
+    platform::report_panics();
     if let Err(error) = platform::run() {
         platform::report_fatal(&error);
         std::process::exit(1);

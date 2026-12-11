@@ -429,7 +429,7 @@ unsafe fn draw_heading(mem: HDC, st: &State, section: Section, r: Rect) {
             DT_LEFT | DT_VCENTER,
         );
         if section == Section::FineTune {
-            let hint = "Drag, scroll or type a number. Double-click resets.";
+            let hint = "Drag, or click then scroll or type. Double-click resets.";
             text(mem, hint, r, st.fonts.small, t.muted, DT_RIGHT | DT_VCENTER);
         }
     }

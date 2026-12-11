@@ -14,7 +14,7 @@ use std::ptr::null_mut;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Controls::{SetScrollInfo, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
@@ -34,7 +34,7 @@ use super::tabbar::{self, TabView};
 use super::{autostart, tray, win};
 use crate::layout::Rect;
 use crate::settings::{Field, Settings};
-use crate::settings_ui::{self, Control, Layout, PRESETS, Toggle};
+use crate::settings_ui::{self, Control, Layout, PRESETS, Toggle, WheelAccumulator};
 
 mod canvas;
 mod paint;
@@ -248,6 +248,11 @@ struct State {
     more: bool,
     layout: Layout,
     scroll: i32,
+    /// Wheel movement too small to act on yet.
+    wheel: WheelAccumulator,
+    /// Where the pointer was when the wheel last scrolled the page. Until it moves or clicks,
+    /// the wheel keeps scrolling the page, even once that brings the focused dial under it.
+    page_wheel: Option<(i32, i32)>,
     fonts: Fonts,
     sample: Sample,
     hover: Option<Control>,
@@ -314,7 +319,7 @@ struct Effects {
     track_leave: bool,
     /// The window rectangle Windows suggested for a new DPI.
     resize: Option<RECT>,
-    dark_title: Option<bool>,
+    dark_frame: Option<bool>,
     post: Option<usize>,
     error: Option<String>,
     close: bool,
@@ -393,6 +398,8 @@ pub fn open(instance: HINSTANCE, controller: HWND, settings: Settings) {
         more: false,
         layout,
         scroll: 0,
+        wheel: WheelAccumulator::default(),
+        page_wheel: None,
         fonts: Fonts::new(dpi),
         sample: Sample::new(),
         hover: None,
@@ -423,7 +430,7 @@ pub fn open(instance: HINSTANCE, controller: HWND, settings: Settings) {
     };
     if let Ok(hwnd) = created {
         WINDOW.set(hwnd);
-        set_dark_title(hwnd, !light);
+        set_dark_frame(hwnd, !light);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -484,7 +491,11 @@ fn outer_size(dpi: u32, width: i32, height: i32) -> (i32, i32) {
     (rc.right - rc.left + scrollbar, rc.bottom - rc.top)
 }
 
-fn set_dark_title(hwnd: HWND, dark: bool) {
+/// Makes the parts Windows draws, the title bar and the scroll bar, dark or light.
+///
+/// `SetWindowTheme` sends `WM_THEMECHANGED` straight back to the window. Both callers have let go
+/// of the state and set its theme first, so the handler finds nothing to change and can't loop.
+fn set_dark_frame(hwnd: HWND, dark: bool) {
     let value = BOOL::from(dark);
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -494,6 +505,14 @@ fn set_dark_title(hwnd: HWND, dark: bool) {
             size_of::<BOOL>() as u32,
         )
     };
+    // Best effort for the scroll bar: the dark theme class is undocumented, and where it is
+    // missing the bar just stays light. Null goes back to the window's default theme.
+    let theme = if dark {
+        w!("DarkMode_Explorer")
+    } else {
+        PCWSTR::null()
+    };
+    let _ = unsafe { SetWindowTheme(hwnd, theme, PCWSTR::null()) };
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -577,10 +596,15 @@ unsafe fn on_message(
                 info.ptMaxTrackSize.x = w;
             }
             WM_DPICHANGED => {
-                st.dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                let dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                // The offset is in pixels: scale it to stay on the same part of the page.
+                st.scroll = st.scroll * dpi as i32 / st.dpi.max(1) as i32;
+                st.dpi = dpi;
                 st.fonts = Fonts::new(st.dpi);
-                st.relayout();
-                // The resize re-enters with WM_SIZE, which lays the page out again.
+                // Not `relayout`: the client area still has its old size, and clamping the
+                // offset to that would lose it when the DPI drops. The resize re-enters with
+                // WM_SIZE, which lays the page out again and clamps to the new size.
+                st.layout = Layout::new(st.client.0, st.dpi, st.more);
                 fx.resize = Some(*(lparam.0 as *const RECT));
                 fx.repaint = true;
             }
@@ -588,7 +612,7 @@ unsafe fn on_message(
                 let light = win::light_theme();
                 if light != st.theme.light {
                     st.theme = theme(light);
-                    fx.dark_title = Some(!light);
+                    fx.dark_frame = Some(!light);
                     fx.repaint = true;
                 }
                 return None;
@@ -718,8 +742,8 @@ unsafe fn apply(hwnd: HWND, fx: Effects) {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        if let Some(dark) = fx.dark_title {
-            set_dark_title(hwnd, dark);
+        if let Some(dark) = fx.dark_frame {
+            set_dark_frame(hwnd, dark);
         }
         if let Some(code) = fx.post {
             let _ = PostMessageW(
@@ -752,6 +776,10 @@ fn changed(fx: &mut Effects) {
 }
 
 fn on_move(st: &mut State, x: i32, y: i32, fx: &mut Effects) {
+    // Compared by position: Windows also sends this message when the pointer hasn't moved.
+    if st.page_wheel.is_some_and(|at| at != (x, y)) {
+        st.page_wheel = None;
+    }
     if let Some(d) = &st.drag {
         let value = if d.dial {
             settings_ui::dial_drag(d.field, d.start, y - d.y, st.dpi)
@@ -777,6 +805,7 @@ fn on_move(st: &mut State, x: i32, y: i32, fx: &mut Effects) {
 fn on_down(st: &mut State, x: i32, y: i32, double: bool, fx: &mut Effects) {
     st.typing = None;
     st.cues = false;
+    st.page_wheel = None;
     fx.repaint = true;
     let Some(control) = st.layout.hit(x, y, st.scroll) else {
         return;
@@ -890,15 +919,22 @@ fn set_scroll(st: &mut State, scroll: i32, fx: &mut Effects) {
 }
 
 fn on_wheel(st: &mut State, x: i32, y: i32, delta: i32, fx: &mut Effects) {
-    // Turning the wheel over a dial turns the dial; anywhere else it scrolls the page.
-    if let Some(Control::Dial(field)) = st.layout.hit(x, y, st.scroll) {
-        let value = field.get(&st.settings) + settings_ui::step(field) * delta.signum();
-        if st.set(field, value) {
+    // The wheel turns the dial that has the focus while the pointer is over it; anywhere else it
+    // scrolls the page. A dial that the scrolling brings under the pointer is left alone, focused
+    // or not, until the pointer moves or clicks.
+    if let Some(Control::Dial(field)) = st.layout.hit(x, y, st.scroll)
+        && st.focus == Some(Control::Dial(field))
+        && st.page_wheel != Some((x, y))
+    {
+        let notches = st.wheel.notches(delta);
+        let value = field.get(&st.settings) + settings_ui::step(field) * notches;
+        if notches != 0 && st.set(field, value) {
             changed(fx);
         }
         return;
     }
-    let scroll = st.scroll - delta * st.s(48) / 120;
+    st.page_wheel = Some((x, y));
+    let scroll = st.scroll - st.wheel.pixels(delta, st.s(48));
     set_scroll(st, scroll, fx);
 }
 

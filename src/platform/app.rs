@@ -11,7 +11,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-use super::hooks::WinEvent;
+use super::hooks::{self, WinEvent};
 use super::tabbar::{TabBar, TabView, ZOrder};
 use super::win::{self, Win};
 use crate::command::TabCommand;
@@ -23,6 +23,10 @@ use crate::settings::{MaximizedBar, Settings};
 
 pub const TIMER_DRAG: usize = 1;
 const DRAG_POLL_MS: u32 = 50;
+pub const TIMER_HOVER: usize = 3;
+/// How often auto-hidden bars follow the pointer. Only runs while a group exists and the setting
+/// is on.
+pub const HOVER_POLL_MS: u32 = 100;
 
 struct Drag {
     window: Win,
@@ -97,7 +101,25 @@ impl App {
         let Some(id) = self.groups.group_of(w) else {
             return;
         };
+        let Some(old) = self.groups.get(id).map(|g| g.active()) else {
+            return;
+        };
         if self.groups.activate(w).is_some() {
+            // Chosen from the taskbar or Alt+Tab rather than a tab: it takes over from the tab
+            // that was showing, maximized if that one was, and the rest line up behind it.
+            // Not while the group is minimized, though. As its showing tab goes down Windows
+            // activates the next window in the z-order, which is a member that has already been
+            // asked to minimize. Moving or maximizing anything now would be carried out after
+            // that and bring the group straight back up.
+            if !self.minimized.contains(&id) {
+                if win::is_maximized(old) {
+                    if !win::is_maximized(w) {
+                        win::maximize(w);
+                    }
+                } else {
+                    self.sync(id);
+                }
+            }
             self.restack(id);
             self.refresh_bar(id);
         } else {
@@ -144,11 +166,14 @@ impl App {
     /// Expands bars on maximized and top-snapped windows while the pointer is at the top edge,
     /// and tucks or hides them again when it leaves.
     pub fn on_hover_tick(&mut self) {
-        if self.settings.maximized == MaximizedBar::Always {
+        let ids = self.groups.ids();
+        // Nothing to follow: stop polling until a bar is created or the setting changes.
+        if ids.is_empty() || self.settings.maximized == MaximizedBar::Always {
+            let _ = unsafe { KillTimer(Some(self.controller), TIMER_HOVER) };
             return;
         }
         let (x, y) = win::cursor_pos();
-        for id in self.groups.ids() {
+        for id in ids {
             let Some(active) = self.groups.get(id).map(|g| g.active()) else {
                 continue;
             };
@@ -163,7 +188,7 @@ impl App {
             let Some(bar) = self.bars.get(&id) else {
                 continue;
             };
-            let revealed = layout::in_reveal_band(work, &metrics, x, y);
+            let revealed = layout::in_reveal_band(frame, work, &metrics, x, y);
             // A bar stays as it is while one of its tabs is pressed.
             if revealed != bar.is_expanded() && !bar.is_pressed() {
                 self.place_bar(id);
@@ -199,17 +224,21 @@ impl App {
     /// The window that `dragged` would group with if released at screen point (x, y).
     fn drop_target(&self, dragged: Win, x: i32, y: i32) -> Option<Win> {
         let own_group = self.groups.group_of(dragged);
-        for (&id, bar) in &self.bars {
-            if Some(id) != own_group && bar.visible_rect().is_some_and(|r| r.contains(x, y)) {
-                return self.groups.get(id).map(|g| g.active());
-            }
-        }
+        // Topmost first, so whatever covers a window or a bar at the cursor hides it from the
+        // drag too.
         for w in win::top_level_windows() {
             if w == dragged || (own_group.is_some() && self.groups.group_of(w) == own_group) {
                 continue;
             }
-            // Bars were handled above; mostly transparent, they must not block what is below.
-            if !win::is_opaque_surface(w) || self.bars.values().any(|b| b.hwnd() == w.hwnd()) {
+            // A bar is a drop zone where its tabs are and lets everything else through to what is
+            // below. Tested before opacity: a tucked bar is click-through but still a target.
+            if let Some((&id, bar)) = self.bars.iter().find(|(_, b)| b.hwnd() == w.hwnd()) {
+                if Some(id) != own_group && bar.visible_rect().is_some_and(|r| r.contains(x, y)) {
+                    return self.groups.get(id).map(|g| g.active());
+                }
+                continue;
+            }
+            if !win::is_opaque_surface(w) {
                 continue;
             }
             let Some(frame) = win::frame(w) else { continue };
@@ -244,13 +273,18 @@ impl App {
             self.bars.remove(&gone);
             self.minimized.remove(&gone);
         }
+        // The moves posted below must be seen, and until there is a group nothing watches for
+        // them. The controller keeps the hook on from here, now that a group exists.
+        hooks::watch_members(true);
         let members = self
             .groups
             .get(merged.group)
             .map(|g| g.members().to_vec())
             .unwrap_or_default();
         for m in members {
-            if m == dragged && maximized {
+            if maximized && win::is_maximized(m) {
+                // Sizing a maximized window, the target above all, would restore it.
+            } else if maximized && m == dragged {
                 win::maximize(m);
             } else {
                 win::set_frame(m, frame);
@@ -264,9 +298,20 @@ impl App {
         let Some(id) = self.groups.group_of(w) else {
             return;
         };
-        if !self.minimized.insert(id) {
+        // Grouply's own follow-up minimizes of the rest of a group.
+        if self.minimized.contains(&id) {
             return;
         }
+        // Only the showing tab stands for the group. The shell also minimizes the others one by
+        // one (Win+Home, shaking another window's title bar) while the group stays up. Such a
+        // member goes straight back behind the showing tab: left minimized, it would return
+        // later at a stale place and size and pull the group there.
+        if self.groups.get(id).is_some_and(|g| g.active() != w) {
+            self.restoring.insert(w);
+            win::restore_quietly(w);
+            return;
+        }
+        self.minimized.insert(id);
         if let Some(group) = self.groups.get(id) {
             for m in group.members().iter().copied().filter(|&m| m != w) {
                 win::minimize_quietly(m);
@@ -282,10 +327,14 @@ impl App {
             return;
         };
         if !self.restoring.remove(&w) {
-            self.groups.activate(w);
-            if self.minimized.remove(&id)
-                && let Some(group) = self.groups.get(id)
-            {
+            let unit = self.minimized.remove(&id);
+            // Restoring a minimized group shows the window that was restored. A member restored
+            // on its own only takes over when the user brought it forward, not when the shell
+            // restores windows in bulk.
+            if unit || win::foreground() == Some(w) {
+                self.groups.activate(w);
+            }
+            if unit && let Some(group) = self.groups.get(id) {
                 for m in group.inactive() {
                     if win::is_minimized(m) {
                         self.restoring.insert(m);
@@ -314,9 +363,10 @@ impl App {
     fn apply_removal(&mut self, removed: Removed<Win>) {
         match removed {
             Removed::NotGrouped => {}
-            Removed::Dissolved { group, .. } => {
+            Removed::Dissolved { group, survivor } => {
                 self.bars.remove(&group);
                 self.minimized.remove(&group);
+                self.icons.remove(&survivor);
             }
             Removed::Remains {
                 group,
@@ -369,6 +419,10 @@ impl App {
     }
 
     fn switch_to(&mut self, id: GroupId, index: usize) {
+        // A minimized group has no frame to hand on: its windows are parked off screen.
+        if self.minimized.contains(&id) {
+            return;
+        }
         let Some(group) = self.groups.get(id) else {
             return;
         };
@@ -416,11 +470,21 @@ impl App {
         let frame = win::frame(w);
         let removed = self.groups.remove(w);
         self.apply_removal(removed);
+        self.icons.remove(&w);
         if let Some(f) = frame {
             let m = self.settings.metrics.scaled(win::dpi(w));
             let (x, y) = win::cursor_pos();
-            let (left, top) = (x - m.tab_max / 2, y - m.height / 2);
-            win::set_frame(w, Rect::new(left, top, left + f.width(), top + f.height()));
+            let (mut left, mut top) = (x - m.tab_max / 2, y - m.height / 2);
+            let (mut width, mut height) = (f.width(), f.height());
+            // A tab pulled off a maximized group is the size of the screen. Dropped at the cursor
+            // like that it would hang off the edge, so it becomes a window that fits instead.
+            let work = win::work_area_at(x, y);
+            if win::is_maximized(w) || (width >= work.width() && height >= work.height()) {
+                (width, height) = (work.width() * 2 / 3, work.height() * 2 / 3);
+                left = left.clamp(work.left, (work.right - width).max(work.left));
+                top = top.clamp(work.top, (work.bottom - height).max(work.top));
+            }
+            win::set_frame(w, Rect::new(left, top, left + width, top + height));
         }
         win::activate(w);
     }
@@ -431,16 +495,30 @@ impl App {
         let members = self.groups.dissolve(id);
         self.bars.remove(&id);
         self.minimized.remove(&id);
-        let Some(origin) = active.and_then(win::frame) else {
+        for w in &members {
+            self.icons.remove(w);
+        }
+        // A minimized group has no position on screen to cascade from: its windows are parked
+        // far off it, and they are left to be restored one by one.
+        let Some(active) = active.filter(|&a| !win::is_minimized(a)) else {
             return;
         };
-        let step = self
-            .settings
-            .metrics
-            .scaled(active.map_or(96, win::dpi))
-            .height;
+        // Behind a maximized window the others are the size of the screen. They cascade from a
+        // window-sized place in the middle of it instead of hanging off its edges.
+        let origin = if win::is_maximized(active) {
+            let work = win::work_area(active);
+            let (width, height) = (work.width() * 2 / 3, work.height() * 2 / 3);
+            let (left, top) = (work.left + width / 4, work.top + height / 4);
+            Some(Rect::new(left, top, left + width, top + height))
+        } else {
+            win::frame(active)
+        };
+        let Some(origin) = origin else {
+            return;
+        };
+        let step = self.settings.metrics.scaled(win::dpi(active)).height;
         let mut offset = 0;
-        for w in members.into_iter().filter(|&w| Some(w) != active) {
+        for w in members.into_iter().filter(|&w| w != active) {
             offset += step;
             win::set_frame(w, origin.offset(offset, offset));
         }
@@ -461,6 +539,10 @@ impl App {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn has_groups(&self) -> bool {
+        !self.groups.ids().is_empty()
     }
 
     /// Applies changed settings to the running instance.
@@ -524,6 +606,11 @@ impl App {
             match created {
                 Ok(bar) => {
                     self.bars.insert(id, bar);
+                    if self.settings.maximized != MaximizedBar::Always {
+                        let _ = unsafe {
+                            SetTimer(Some(self.controller), TIMER_HOVER, HOVER_POLL_MS, None)
+                        };
+                    }
                 }
                 Err(_) => return,
             }
@@ -557,6 +644,11 @@ impl App {
         let Some(frame) = win::frame(active) else {
             return;
         };
+        // Nothing may be drawn over a video, a slideshow or a browser in fullscreen.
+        if win::is_fullscreen(active, frame) {
+            bar.hide();
+            return;
+        }
         let work = win::work_area(active);
         let dpi = win::dpi(active);
         let metrics = self.settings.metrics.scaled(dpi);
@@ -567,7 +659,7 @@ impl App {
             && !bar.is_pressed()
         {
             let (x, y) = win::cursor_pos();
-            if !layout::in_reveal_band(work, &metrics, x, y) {
+            if !layout::in_reveal_band(frame, work, &metrics, x, y) {
                 if self.settings.maximized == MaximizedBar::Hidden {
                     bar.hide();
                     return;
@@ -598,14 +690,18 @@ impl App {
     }
 
     /// Regroups windows handed over by the previous instance. Windows that have since closed or
-    /// can no longer be managed are left out.
+    /// can no longer be managed are left out; ones on another virtual desktop stay grouped.
     pub fn adopt(&mut self, saved: &[SavedGroup]) {
+        if !saved.is_empty() {
+            // As in `merge`: the moves posted while regrouping must be seen.
+            hooks::watch_members(true);
+        }
         for group in saved {
             let members: Vec<Win> = group
                 .members
                 .iter()
                 .map(|&h| Win(h))
-                .filter(|&w| win::is_groupable(w) && self.groups.group_of(w).is_none())
+                .filter(|&w| win::is_manageable(w) && self.groups.group_of(w).is_none())
                 .collect();
             let Some((&first, rest)) = members.split_first() else {
                 continue;

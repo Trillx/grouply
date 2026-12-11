@@ -2,19 +2,22 @@
 //!
 //! A running executable can't be overwritten but can be renamed. So the update is staged as
 //! `grouply.exe.new` beside it, the running file is renamed to `.old`, the new one takes its name,
-//! and the new instance is started with the current groups. It waits for this one to exit, then
-//! deletes `.old`.
+//! and the new instance is started with the current groups. It waits for this one to exit, and
+//! deletes `.old` once it has started up. If it can't start, the previous build goes back.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io, ptr, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+use windows::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64};
+use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -25,12 +28,33 @@ pub const WM_APP_UPDATE: u32 = WM_APP + 4;
 const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_EXECUTABLE: usize = 64 * 1024 * 1024;
 
+/// How long a freshly started update is watched before the running build gives way to it.
+const STARTUP_WATCH: Duration = Duration::from_millis(1500);
+
 pub enum Outcome {
     Checked(Result<Manifest, String>),
     Downloaded(Result<PathBuf, String>),
 }
 
-/// Runs `job` on a worker thread and posts its outcome to `controller` as `WM_APP_UPDATE`.
+/// Finished jobs waiting for the UI thread.
+static OUTCOMES: Mutex<Vec<Outcome>> = Mutex::new(Vec::new());
+
+/// The release asset for this machine. An x64 build running emulated on an ARM64 PC asks for
+/// the ARM64 build, so its next update makes it native. Only this call sees through emulation;
+/// when it fails, the build keeps its own architecture.
+pub fn native_arch() -> &'static str {
+    let mut process = IMAGE_FILE_MACHINE::default();
+    let mut native = IMAGE_FILE_MACHINE::default();
+    let known = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) };
+    if known.is_ok() && native == IMAGE_FILE_MACHINE_ARM64 {
+        "arm64"
+    } else {
+        update::ARCH
+    }
+}
+
+/// Runs `job` on a worker thread, then wakes `controller` with `WM_APP_UPDATE` to [`take`] the
+/// outcome.
 pub fn start(controller: HWND, job: Job) {
     let target = controller.0 as isize;
     thread::spawn(move || {
@@ -38,27 +62,20 @@ pub fn start(controller: HWND, job: Job) {
             Job::Check { url } => Outcome::Checked(fetch_manifest(&url)),
             Job::Download(asset) => Outcome::Downloaded(fetch_build(&asset)),
         };
-        let outcome = Box::into_raw(Box::new(outcome));
-        let posted = unsafe {
-            PostMessageW(
-                Some(HWND(target as _)),
-                WM_APP_UPDATE,
-                WPARAM(0),
-                LPARAM(outcome as isize),
-            )
-        };
-        if posted.is_err() {
-            drop(unsafe { Box::from_raw(outcome) });
-        }
+        OUTCOMES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(outcome);
+        // The message is only a wake-up and carries nothing, so one that some other program
+        // sends to the controller finds an empty queue and does no harm.
+        let _ =
+            unsafe { PostMessageW(Some(HWND(target as _)), WM_APP_UPDATE, WPARAM(0), LPARAM(0)) };
     });
 }
 
-/// Reclaims the outcome carried by a `WM_APP_UPDATE` message.
-///
-/// # Safety
-/// `lparam` must come from a `WM_APP_UPDATE` posted by `start`, and be taken only once.
-pub unsafe fn take(lparam: LPARAM) -> Outcome {
-    *unsafe { Box::from_raw(lparam.0 as *mut Outcome) }
+/// The outcomes of the jobs that have finished since the last call.
+pub fn take() -> Vec<Outcome> {
+    std::mem::take(&mut *OUTCOMES.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 fn fetch_manifest(url: &str) -> Result<Manifest, String> {
@@ -73,7 +90,7 @@ fn fetch_build(asset: &Asset) -> Result<PathBuf, String> {
     if update::hex(&sha256(&bytes)?) != asset.sha256 {
         return Err("the download is corrupt (checksum mismatch)".into());
     }
-    if update::pe_machine(&bytes) != Some(update::PE_MACHINE) {
+    if update::pe_machine(&bytes) != Some(update::pe_machine_for(native_arch())) {
         return Err("the download is not a Grouply build for this processor".into());
     }
     let staged = sibling(&current_exe()?, "new");
@@ -91,12 +108,53 @@ pub fn install(staged: &Path, groups: &[SavedGroup]) -> Result<(), String> {
         let _ = fs::rename(&old, &exe);
         return Err(file_error("move the update into place", &e));
     }
-    if let Err(e) = Command::new(&exe).args(Launch::args_for(groups)).spawn() {
+    let undo = || {
         let _ = fs::rename(&exe, staged);
         let _ = fs::rename(&old, &exe);
-        return Err(format!("couldn't start the new version: {e}"));
+    };
+    let mut child = match Command::new(&exe).args(Launch::args_for(groups)).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            undo();
+            return Err(format!("couldn't start the new version: {e}"));
+        }
+    };
+    // The new instance waits for this one to exit before it does anything, so if it is already
+    // gone it could not start at all (a missing DLL, a damaged or blocked file) and the build
+    // that works stays.
+    let checks = 30;
+    for _ in 0..checks {
+        thread::sleep(STARTUP_WATCH / checks);
+        if let Ok(Some(status)) = child.try_wait() {
+            undo();
+            return Err(format!(
+                "the new version stopped as soon as it started ({status})"
+            ));
+        }
     }
     Ok(())
+}
+
+/// Puts the previous build back in place of this one, which was started by an update and could
+/// not start up. Returns whether it did. The failed build is left as `.new`, which the restored
+/// build deletes when it next starts.
+pub fn roll_back() -> bool {
+    let Ok(exe) = current_exe() else {
+        return false;
+    };
+    let (old, failed) = (sibling(&exe, "old"), sibling(&exe, "new"));
+    if !old.exists() {
+        return false;
+    }
+    let _ = fs::remove_file(&failed);
+    if fs::rename(&exe, &failed).is_err() {
+        return false;
+    }
+    if fs::rename(&old, &exe).is_err() {
+        let _ = fs::rename(&failed, &exe);
+        return false;
+    }
+    true
 }
 
 /// Deletes what an earlier update left behind. The previous executable may stay locked for a
